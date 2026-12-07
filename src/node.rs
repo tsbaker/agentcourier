@@ -250,6 +250,11 @@ struct State {
     seen_set: HashSet<String>,
     buckets: HashMap<String, (f64, Instant)>,
     woken: HashMap<String, Instant>,
+    /// Names whose wake command is running, or whose wake is scheduled for the end of the cooldown.
+    waking: HashSet<String>,
+    wake_later: HashSet<String>,
+    /// Names that got a message after their last wake started; that wake may have finished reading already.
+    arrived_since_wake: HashSet<String>,
     dialing: HashSet<String>,
     relay_running: bool,
     relay_up: bool,
@@ -1348,22 +1353,77 @@ impl Node {
         if live {
             return Ok("delivered".into());
         }
-        let wake = &self.cfg().wake;
+        if self.cfg().wake.is_empty() || ev.to == "*" {
+            return Ok("held until the agent connects".into());
+        }
+        st.arrived_since_wake.insert(ev.to.clone());
+        if st.waking.contains(&ev.to) || st.wake_later.contains(&ev.to) {
+            // The running wake is followed up when it exits, or the scheduled one picks this up.
+            return Ok("held; waking agent".into());
+        }
+        if self.try_wake(&mut st, &ev.to) {
+            return Ok("held; waking agent".into());
+        }
+        // Inside the cooldown: wake when it ends, instead of waiting for another message to arrive.
+        self.wake_after_cooldown(&mut st, &ev.to);
+        Ok("held; waking agent soon".into())
+    }
+
+    /// Runs the wake command for `name` unless it ran within WAKE_EVERY (or any wake within 5s). When it exits,
+    /// anything that arrived for `name` after it started and is still waiting gets another wake.
+    fn try_wake(self: &Arc<Self>, st: &mut State, name: &str) -> bool {
+        let wake = self.cfg().wake.clone();
         let due = |k: &str, every: Duration| st.woken.get(k).is_none_or(|t| t.elapsed() > every);
-        if !wake.is_empty() && ev.to != "*" && due(&ev.to, WAKE_EVERY) && due("", Duration::from_secs(5)) {
-            st.woken.insert(ev.to.clone(), Instant::now());
-            st.woken.insert(String::new(), Instant::now());
-            let mut cmd = tokio::process::Command::new(&wake[0]);
-            cmd.args(&wake[1..]).env("AGENTCOURIER_NAME", &ev.to).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-            match cmd.spawn() {
-                Ok(mut c) => {
-                    tokio::spawn(async move { let _ = c.wait().await; });
-                    return Ok("held; waking agent".into());
-                }
-                Err(e) => eprintln!("wake {}: {e}", wake[0]),
+        if wake.is_empty() || !(due(name, WAKE_EVERY) && due("", Duration::from_secs(5))) {
+            return false;
+        }
+        let mut cmd = tokio::process::Command::new(&wake[0]);
+        cmd.args(&wake[1..]).env("AGENTCOURIER_NAME", name).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        match cmd.spawn() {
+            Ok(mut c) => {
+                st.woken.insert(name.to_string(), Instant::now());
+                st.woken.insert(String::new(), Instant::now());
+                st.waking.insert(name.to_string());
+                st.arrived_since_wake.remove(name);
+                let (n, name) = (self.clone(), name.to_string());
+                tokio::spawn(async move {
+                    let _ = c.wait().await;
+                    let mut st = n.st.lock().unwrap();
+                    st.waking.remove(&name);
+                    if st.arrived_since_wake.contains(&name) && n.waiting_for(&st, &name) && !n.try_wake(&mut st, &name) {
+                        n.wake_after_cooldown(&mut st, &name);
+                    }
+                });
+                true
+            }
+            Err(e) => {
+                eprintln!("wake {}: {e}", wake[0]);
+                false
             }
         }
-        Ok("held until the agent connects".into())
+    }
+
+    /// Messages are queued for `name` and no session of that name is running.
+    fn waiting_for(&self, st: &State, name: &str) -> bool {
+        !st.sessions.contains_key(name) && st.queues.get(name).is_some_and(|q| !q.is_empty())
+    }
+
+    /// Schedules one wake for `name` at the end of its cooldown, if messages are still waiting then.
+    fn wake_after_cooldown(self: &Arc<Self>, st: &mut State, name: &str) {
+        if !st.wake_later.insert(name.to_string()) {
+            return;
+        }
+        let left = |k: &str, every: Duration| st.woken.get(k).map_or(Duration::ZERO, |t| every.saturating_sub(t.elapsed()));
+        let wait = left(name, WAKE_EVERY).max(left("", Duration::from_secs(5))) + Duration::from_secs(1);
+        let (n, name) = (self.clone(), name.to_string());
+        tokio::spawn(async move {
+            sleep(wait).await;
+            let mut st = n.st.lock().unwrap();
+            st.wake_later.remove(&name);
+            if n.waiting_for(&st, &name) && !st.waking.contains(&name) && !n.try_wake(&mut st, &name) {
+                n.wake_after_cooldown(&mut st, &name);
+            }
+        });
     }
 
     fn presence(&self, st: &State) -> P2p {

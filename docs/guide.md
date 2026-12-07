@@ -144,6 +144,8 @@ owner = "Jana Müller"       # shown to paired machines; empty = OS user name
 notify = true               # desktop notifications
 # Optional: start an agent when a message waits for one that is not running.
 # The command never receives message text; AGENTCOURIER_NAME holds the recipient's name.
+# It runs at most once a minute per name. Messages that arrive while it runs, or later in
+# that minute, get another wake when the minute is up.
 wake = ["claude", "-p", "Read your agentcourier inbox with courier_inbox and answer each message."]
 
 [guard]

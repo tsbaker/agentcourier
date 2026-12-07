@@ -132,3 +132,46 @@ fn recv_waits_briefly_for_a_name_being_released() {
     let out = reader.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// A message that arrives while the wake command runs, after it read the inbox, must get a wake of its own once the
+/// cooldown ends, instead of waiting until some later message arrives. Takes about a minute (WAKE_EVERY).
+#[cfg(unix)]
+#[test]
+fn message_arriving_during_a_wake_gets_its_own_wake() {
+    use std::os::unix::fs::PermissionsExt;
+    let n = Node::start("rewake");
+    let dir = std::fs::canonicalize(DIR).unwrap().join("rewake");
+    let (script, wakes, got) = (dir.join("wake.sh"), dir.join("wakes.log"), dir.join("got.log"));
+    // Reads the inbox first, then stays busy for two seconds, like an answerer still replying.
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho woke >> '{}'\n'{}' recv --as \"$AGENTCOURIER_NAME\" >> '{}'\nsleep 2\n",
+            wakes.display(),
+            env!("CARGO_BIN_EXE_agentcourier"),
+            got.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = dir.join("config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("wake = [\"{}\"]\n{text}", script.display())).unwrap();
+    assert!(n.cmd(&["reload"]).output().unwrap().status.success());
+
+    assert_eq!(n.json(&["send", "bot", "first"])["status"], "held; waking agent");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&got).unwrap_or_default().contains("first") {
+        assert!(Instant::now() < deadline, "first wake never read its message");
+        sleep(Duration::from_millis(100));
+    }
+    // The wake already read its inbox and is still running.
+    assert_eq!(n.json(&["send", "bot", "second"])["status"], "held; waking agent");
+
+    let deadline = Instant::now() + Duration::from_secs(80);
+    while !std::fs::read_to_string(&got).unwrap_or_default().contains("second") {
+        assert!(Instant::now() < deadline, "second message was never woken for");
+        sleep(Duration::from_millis(500));
+    }
+    assert_eq!(std::fs::read_to_string(&wakes).unwrap().lines().count(), 2);
+}
