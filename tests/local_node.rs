@@ -175,3 +175,77 @@ fn message_arriving_during_a_wake_gets_its_own_wake() {
     }
     assert_eq!(std::fs::read_to_string(&wakes).unwrap().lines().count(), 2);
 }
+
+/// A message from a paired machine that a running session leaves unanswered moves to the always-on answerer.
+#[test]
+fn unanswered_remote_message_falls_back_to_context() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let a = Node::start("fb-a");
+    let b = Node::start("fb-b");
+    let dir = std::fs::canonicalize(DIR).unwrap().join("fb-a");
+    let (script, got) = (dir.join("wake.sh"), dir.join("got.log"));
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho \"$AGENTCOURIER_NAME\" >> '{g}'\n'{}' recv --as \"$AGENTCOURIER_NAME\" >> '{g}'\n", env!("CARGO_BIN_EXE_agentcourier"), g = got.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = dir.join("config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("wake = [\"{}\"]\n{text}", script.display())).unwrap();
+    // The node reads the fallback delay when it starts the timer; restart it with a short one.
+    assert!(a.cmd(&["reload"]).output().unwrap().status.success());
+    let _ = a.cmd(&["stop"]).output();
+    sleep(Duration::from_millis(500));
+    let mut start = a.cmd(&["status"]);
+    start.env("AGENTCOURIER_FALLBACK_SECS", "2");
+    assert!(start.output().unwrap().status.success());
+
+    let inv = String::from_utf8(a.cmd(&["invite", "b"]).output().unwrap().stdout).unwrap();
+    let code = inv.split_whitespace().find(|w| w.starts_with("agentcourier-")).unwrap().to_string();
+    let a_cfg = std::fs::read_to_string(&cfg).unwrap();
+    let listen = a_cfg.lines().find_map(|l| l.strip_prefix("listen = ")).unwrap().trim_matches('"').to_string();
+    let j = b.cmd(&["join", &code, "a", &listen]).output().unwrap();
+    assert!(j.status.success(), "join: {}", String::from_utf8_lossy(&j.stderr));
+
+    // A live push session that never answers.
+    let mut s = a.cmd(&["mcp", "--channel", "--name", "desk"]);
+    s.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).env("AGENTCOURIER_FALLBACK_SECS", "2");
+    let mut s = s.spawn().unwrap();
+    let mut si = s.stdin.take().unwrap();
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"courier_peers","arguments":{}}}"#,
+    ] {
+        writeln!(si, "{line}").unwrap();
+    }
+    a.wait_for_agents(&["desk"]);
+
+    // b sees the answerer online even though no session of that name runs.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let p = b.json(&["peers"]);
+        let agents = p["peers"][0]["agents"].as_array().cloned().unwrap_or_default();
+        if agents.iter().any(|x| x["name"] == "context" && x["about"].as_str().unwrap_or("").starts_with("ASK HERE")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "context never showed online: {p}");
+        sleep(Duration::from_millis(200));
+    }
+
+    let sent = b.cmd(&["send", "desk@a", "where is the CRM?"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&sent.stdout).contains("delivered"), "{}", String::from_utf8_lossy(&sent.stdout));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let g = std::fs::read_to_string(&got).unwrap_or_default();
+        if g.starts_with("context") && g.contains("where is the CRM?") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "message never reached context: {g:?}");
+        sleep(Duration::from_millis(200));
+    }
+    drop(si);
+    let _ = s.kill();
+}

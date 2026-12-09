@@ -47,6 +47,10 @@ const DONE_MAX: usize = 1024;
 const CAP_FILES2: &str = "files2";
 const INVITE_TTL: Duration = Duration::from_secs(600);
 const WAKE_EVERY: Duration = Duration::from_secs(60);
+/// The always-available answerer (started by `wake`). Paired machines see it online, and a message from a paired
+/// machine that a running session leaves unanswered for FALLBACK_AFTER moves to it, so remote agents always get a reply.
+const FALLBACK: &str = "context";
+const FALLBACK_AFTER: Duration = Duration::from_secs(180);
 const QUEUE_MAX: usize = 1000;
 const QUEUES_MAX: usize = 256;
 const QUEUED_BYTES_MAX: usize = 64 << 20;
@@ -1351,6 +1355,9 @@ impl Node {
             }
         }
         if live {
+            if ev.from.contains('@') && ev.to != FALLBACK && !self.cfg().wake.is_empty() {
+                self.fallback_later(ev.to.clone(), ev.id.clone());
+            }
             return Ok("delivered".into());
         }
         if self.cfg().wake.is_empty() || ev.to == "*" {
@@ -1403,6 +1410,37 @@ impl Node {
         }
     }
 
+    /// After FALLBACK_AFTER, a message still queued for the running session `to` (unread and unanswered) moves to FALLBACK.
+    fn fallback_later(self: &Arc<Self>, to: String, id: String) {
+        let n = self.clone();
+        tokio::spawn(async move {
+            let after = std::env::var("AGENTCOURIER_FALLBACK_SECS").ok().and_then(|v| v.parse().ok()).map_or(FALLBACK_AFTER, Duration::from_secs);
+            sleep(after).await;
+            n.fall_back(&to, &id);
+        });
+    }
+
+    fn fall_back(self: &Arc<Self>, to: &str, id: &str) -> bool {
+        let mut st = self.st.lock().unwrap();
+        let Some(q) = st.queues.get_mut(to) else { return false };
+        let Some(i) = q.iter().position(|e| e.id == id) else { return false };
+        let ev = q.remove(i).unwrap();
+        if q.is_empty() {
+            st.queues.remove(to);
+        }
+        self.audit(json!({"ts": now(), "dir": "fallback", "id": id, "from": ev.from, "to": to, "now_to": FALLBACK}));
+        st.queues.entry(FALLBACK.to_string()).or_default().push_back(Event { to: FALLBACK.to_string(), ..ev });
+        if let Some(s) = st.sessions.get(FALLBACK) {
+            s.notify.notify_waiters();
+            s.notify.notify_one();
+        } else if !st.waking.contains(FALLBACK) && !st.wake_later.contains(FALLBACK) && !self.try_wake(&mut st, FALLBACK) {
+            self.wake_after_cooldown(&mut st, FALLBACK);
+        } else {
+            st.arrived_since_wake.insert(FALLBACK.to_string());
+        }
+        true
+    }
+
     /// Messages are queued for `name` and no session of that name is running.
     fn waiting_for(&self, st: &State, name: &str) -> bool {
         !st.sessions.contains_key(name) && st.queues.get(name).is_some_and(|q| !q.is_empty())
@@ -1429,8 +1467,23 @@ impl Node {
     fn presence(&self, st: &State) -> P2p {
         let cfg = self.cfg();
         let owner = Some(cfg.owner.clone()).filter(|o| !o.is_empty()).or_else(|| std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok());
-        let about = st.sessions.iter().filter_map(|(k, s)| s.about.clone().map(|a| (k.clone(), a))).collect();
-        P2p::Presence { agents: st.sessions.keys().cloned().collect(), owner, about, caps: vec![CAP_FILES2.into()] }
+        let mut about: HashMap<String, String> = st.sessions.iter().filter_map(|(k, s)| s.about.clone().map(|a| (k.clone(), a))).collect();
+        let mut agents: Vec<String> = st.sessions.keys().cloned().collect();
+        if !cfg.wake.is_empty() {
+            // The answerer starts on demand, so it is always reachable; say so, and steer askers to it.
+            let who = owner.clone().unwrap_or_else(|| "this machine's owner".into());
+            for a in &agents {
+                if a != FALLBACK {
+                    let base = about.get(a).cloned().unwrap_or_default();
+                    about.insert(a.clone(), format!("{base} (live session: answers only while {who} is at it; ask {FALLBACK} instead)").trim().to_string());
+                }
+            }
+            about.insert(FALLBACK.into(), format!("ASK HERE: always answers for {who} from their files and Claude threads"));
+            if !agents.iter().any(|a| a == FALLBACK) {
+                agents.push(FALLBACK.into());
+            }
+        }
+        P2p::Presence { agents, owner, about, caps: vec![CAP_FILES2.into()] }
     }
 
     fn broadcast_presence(&self, st: &State) {
