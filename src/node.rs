@@ -259,6 +259,8 @@ struct State {
     wake_later: HashSet<String>,
     /// Names that got a message after their last wake started; that wake may have finished reading already.
     arrived_since_wake: HashSet<String>,
+    /// (local session, peer, thread or "") a session last sent to, and when. Replies there are its answers: no fallback.
+    asked: HashMap<(String, String, String), Instant>,
     dialing: HashSet<String>,
     relay_running: bool,
     relay_up: bool,
@@ -1355,7 +1357,7 @@ impl Node {
             }
         }
         if live {
-            if ev.from.contains('@') && ev.to != FALLBACK && !self.cfg().wake.is_empty() {
+            if ev.from.contains('@') && ev.to != FALLBACK && !self.cfg().wake.is_empty() && !Self::is_reply(&st, &ev) {
                 self.fallback_later(ev.to.clone(), ev.id.clone());
             }
             return Ok("delivered".into());
@@ -1408,6 +1410,14 @@ impl Node {
                 false
             }
         }
+    }
+
+    /// `ev` answers something its recipient asked that machine: same thread within a day, or no thread within 2 hours.
+    fn is_reply(st: &State, ev: &Event) -> bool {
+        let Some((_, peer)) = ev.from.rsplit_once('@') else { return false };
+        let thread = ev.thread.clone().unwrap_or_default();
+        let window = if thread.is_empty() { Duration::from_secs(2 * 3600) } else { Duration::from_secs(24 * 3600) };
+        st.asked.get(&(ev.to.clone(), peer.to_string(), thread)).is_some_and(|t| t.elapsed() < window)
     }
 
     /// After FALLBACK_AFTER, a message still queued for the running session `to` (unread and unanswered) moves to FALLBACK.
@@ -1549,6 +1559,10 @@ impl Node {
                 let (wtx, wrx) = oneshot::channel();
                 {
                     let mut st = self.st.lock().unwrap();
+                    if st.asked.len() > 10_000 {
+                        st.asked.retain(|_, t| t.elapsed() < Duration::from_secs(24 * 3600));
+                    }
+                    st.asked.insert((from.to_string(), p.clone(), m.thread.clone().unwrap_or_default()), Instant::now());
                     if st.unacked.values().filter(|(q, _)| q == p).count() >= QUEUE_MAX {
                         bail!("too many unconfirmed messages to {p}");
                     }

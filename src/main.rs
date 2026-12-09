@@ -70,7 +70,7 @@ fn parse(args: &[String]) -> Result<(Vec<String>, HashMap<String, String>)> {
             "--channel" | "--no-files" => {
                 flags.insert(a.trim_start_matches('-').into(), String::new());
             }
-            "--name" | "--as" | "--wait" | "--root" | "--about" | "--listen" => {
+            "--name" | "--as" | "--wait" | "--root" | "--about" | "--listen" | "--thread" => {
                 let Some(v) = it.next() else { bail!("{a} needs a value") };
                 let key = match a.as_str() {
                     "--as" => "name",
@@ -236,7 +236,7 @@ async fn run() -> Result<()> {
             let text = if p(2) == Some("-") { std::io::read_to_string(std::io::stdin())? } else { pos[2..].join(" ") };
             let me = name_flag(&flags)?.unwrap_or_else(|| "cli".into());
             let c = ipc::Client::connect(&me, "none", false, None, None, None, true).await?;
-            print(&c.call(json!({"op": "send", "to": to, "text": text})).await?)?;
+            print(&c.call(json!({"op": "send", "to": to, "text": text, "thread": flags.get("thread")})).await?)?;
         }
         Some("send-file") => {
             let (Some(to), Some(path)) = (p(1), p(2)) else { bail!("usage: agentcourier send-file <to> <path>") };

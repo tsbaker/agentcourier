@@ -250,6 +250,63 @@ fn unanswered_remote_message_falls_back_to_context() {
     let _ = s.kill();
 }
 
+/// A reply on a thread the running session started is its answer: it stays with that session and never falls back.
+#[test]
+fn reply_to_own_question_does_not_fall_back() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let a = Node::start("rq-a");
+    let b = Node::start("rq-b");
+    let dir = std::fs::canonicalize(DIR).unwrap().join("rq-a");
+    let (script, got) = (dir.join("wake.sh"), dir.join("got.log"));
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho \"$AGENTCOURIER_NAME\" >> '{g}'\n'{}' recv --as \"$AGENTCOURIER_NAME\" >> '{g}'\n", env!("CARGO_BIN_EXE_agentcourier"), g = got.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = dir.join("config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("wake = [\"{}\"]\n{text}", script.display())).unwrap();
+    let _ = a.cmd(&["stop"]).output();
+    sleep(Duration::from_millis(500));
+    assert!(a.cmd(&["status"]).env("AGENTCOURIER_FALLBACK_SECS", "2").output().unwrap().status.success());
+
+    let inv = String::from_utf8(a.cmd(&["invite", "b"]).output().unwrap().stdout).unwrap();
+    let code = inv.split_whitespace().find(|w| w.starts_with("agentcourier-")).unwrap().to_string();
+    let a_cfg = std::fs::read_to_string(&cfg).unwrap();
+    let listen = a_cfg.lines().find_map(|l| l.strip_prefix("listen = ")).unwrap().trim_matches('"').to_string();
+    assert!(b.cmd(&["join", &code, "a", &listen]).output().unwrap().status.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !a.json(&["peers"])["peers"][0]["online"].as_bool().unwrap_or(false) {
+        assert!(Instant::now() < deadline, "b never connected");
+        sleep(Duration::from_millis(200));
+    }
+
+    // A live session asks b a question on thread t1, then does not check its inbox.
+    let mut s = a.cmd(&["mcp", "--channel", "--name", "desk"]);
+    s.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut s = s.spawn().unwrap();
+    let mut si = s.stdin.take().unwrap();
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"courier_send","arguments":{"to":"x@b","text":"where is the CRM?","thread":"t1"}}}"#,
+    ] {
+        writeln!(si, "{line}").unwrap();
+    }
+    a.wait_for_agents(&["desk"]);
+    sleep(Duration::from_secs(1));
+
+    let sent = b.cmd(&["send", "desk@a", "it is in courier-outbox", "--thread", "t1"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&sent.stdout).contains("delivered"), "{}", String::from_utf8_lossy(&sent.stdout));
+    sleep(Duration::from_secs(5));
+    let g = std::fs::read_to_string(&got).unwrap_or_default();
+    assert!(!g.contains("courier-outbox"), "the reply to desk's own question moved to context: {g:?}");
+    drop(si);
+    let _ = s.kill();
+}
+
 /// The answerer may send from its owner's home folder (not hidden folders or Library); other agents may not.
 #[test]
 fn context_sends_from_home_others_refused() {
