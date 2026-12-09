@@ -1588,13 +1588,21 @@ impl Node {
         let shown = root.display().to_string();
         let root = std::fs::canonicalize(root)?;
         // With the home folder as "project", a manipulated agent could reach every personal file.
-        let homes = ["HOME", "USERPROFILE"].into_iter().filter_map(std::env::var_os).filter_map(|h| std::fs::canonicalize(h).ok());
-        if homes.into_iter().any(|h| h.starts_with(&root)) {
+        let homes: Vec<PathBuf> = ["HOME", "USERPROFILE"].into_iter().filter_map(std::env::var_os).filter_map(|h| std::fs::canonicalize(h).ok()).collect();
+        // The answerer (FALLBACK) shares its owner's whole home folder with paired teammates, minus hidden folders and Library.
+        let whole_home = from == FALLBACK && homes.contains(&root);
+        if !whole_home && homes.iter().any(|h| h.starts_with(&root)) {
             bail!("refused: {shown} is your home folder or contains it; open a project folder instead");
         }
         let full = std::fs::canonicalize(root.join(path)).map_err(|e| anyhow!("{path}: {e}"))?;
         if !full.starts_with(&root) {
             bail!("only files inside {shown} can be sent");
+        }
+        if whole_home {
+            let rel = full.strip_prefix(&root).unwrap_or(&full);
+            if rel.components().any(|c| { let s = c.as_os_str().to_string_lossy(); s.starts_with('.') || s == "Library" }) {
+                bail!("refused: {path} is in a hidden folder or Library");
+            }
         }
         if files::sensitive(&full) {
             bail!("refused: {path} looks like a credential or key file");

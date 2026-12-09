@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "agentcourier"
-version = "2.3.2+opencity.2"
+version = "2.3.2+opencity.3"
 dependencies = [
  "anyhow",
  "blake2",

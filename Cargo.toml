@@ -1,6 +1,6 @@
 [package]
 name = "agentcourier"
-version = "2.3.2+opencity.2"
+version = "2.3.2+opencity.3"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"

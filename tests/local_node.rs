@@ -249,3 +249,38 @@ fn unanswered_remote_message_falls_back_to_context() {
     drop(si);
     let _ = s.kill();
 }
+
+/// The answerer may send from its owner's home folder (not hidden folders or Library); other agents may not.
+#[test]
+fn context_sends_from_home_others_refused() {
+    let a = Node::start("home-a");
+    let b = Node::start("home-b");
+    // Node a's own folder is its HOME here, so the CLI can run inside it with AGENTCOURIER_HOME=".".
+    let home = std::fs::canonicalize(DIR).unwrap().join("home-a");
+    std::fs::create_dir_all(home.join("crm")).unwrap();
+    std::fs::create_dir_all(home.join(".secret")).unwrap();
+    std::fs::write(home.join("crm/list.csv"), "a,b\n1,2\n").unwrap();
+    std::fs::write(home.join(".secret/x.csv"), "no\n").unwrap();
+    // Restart a's node with HOME pointing at the test home.
+    let _ = a.cmd(&["stop"]).output();
+    sleep(Duration::from_millis(500));
+    assert!(a.cmd(&["status"]).env("HOME", &home).output().unwrap().status.success());
+    let inv = String::from_utf8(a.cmd(&["invite", "b"]).output().unwrap().stdout).unwrap();
+    let code = inv.split_whitespace().find(|w| w.starts_with("agentcourier-")).unwrap().to_string();
+    let cfg = std::fs::read_to_string(std::fs::canonicalize(DIR).unwrap().join("home-a/config.toml")).unwrap();
+    let listen = cfg.lines().find_map(|l| l.strip_prefix("listen = ")).unwrap().trim_matches('"').to_string();
+    assert!(b.cmd(&["join", &code, "a", &listen]).output().unwrap().status.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !a.json(&["peers"])["peers"][0]["online"].as_bool().unwrap_or(false) {
+        assert!(Instant::now() < deadline, "b never connected");
+        sleep(Duration::from_millis(200));
+    }
+    let send = |as_: &str, path: &str| {
+        let o = a.cmd(&["send-file", "x@b", path, "--as", as_]).current_dir(&home).env("AGENTCOURIER_HOME", ".").env("HOME", &home).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+    };
+    let ok = send("context", "crm/list.csv");
+    assert!(!ok.contains("refused") && !ok.contains("Error") && !ok.contains("error"), "context send failed: {ok}");
+    assert!(send("context", ".secret/x.csv").contains("hidden folder"), "hidden file was not refused");
+    assert!(send("someone", "crm/list.csv").contains("home folder"), "non-context agent was not refused");
+}
